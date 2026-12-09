@@ -487,77 +487,250 @@
       <div class="px-5 py-4 border-b border-hairline flex items-center justify-between">
         <div>
           <h3 class="text-sm font-bold text-white">Google Colab FastAPI + Cloudflare Tunnel Script</h3>
-          <p class="text-xs text-slate-400">Paste into the final cell of your Colab notebook to expose your trained YOLO/OCR model</p>
+          <p class="text-xs text-slate-400">Paste into the final cell of your Colab notebook to expose your trained T3 reader model</p>
         </div>
         <button id="closeColabBtn" type="button" class="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800">✕</button>
       </div>
       <div class="p-5 overflow-y-auto">
-        <pre id="colabCodeBlock" class="bg-obsidian border border-hairline rounded-xl p-4 text-[11px] text-emerald-300 font-mono overflow-x-auto leading-relaxed"># 1. Install FastAPI, Uvicorn &amp; Cloudflare Tunnel in Google Colab
-!pip install -q fastapi uvicorn python-multipart pillow nest_asyncio
-!wget -q https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -O cloudflared
-!chmod +x cloudflared
+        <pre id="colabCodeBlock" class="bg-obsidian border border-hairline rounded-xl p-4 text-[11px] text-emerald-300 font-mono overflow-x-auto leading-relaxed"><code># 1. Install required packages (connect to the T3 reader model trained in previous cells)
+!pip install -q fastapi uvicorn python-multipart pillow nest_asyncio easyocr
 
-# 2. Wrap your trained YOLO / OCR model in a FastAPI server
-import io, time, threading, subprocess, re
-import nest_asyncio
-from PIL import Image
-from fastapi import FastAPI, UploadFile, File
+import io, os, re, socket, subprocess, threading, time, urllib.request
+import cv2, easyocr, nest_asyncio, numpy as np, torch, torch.nn as nn, uvicorn
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-import uvicorn
+from PIL import Image
+from torchvision import transforms
 
 nest_asyncio.apply()
-app = FastAPI(title="PlateVision AI Colab Backend")
 
-# Allow requests from any browser origin
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 2. Load and verify the T3-b `reader` license plate recognition model from previous cells
+if "device" not in globals():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+if "IMG_H" not in globals() or "IMG_W" not in globals():
+    IMG_H, IMG_W = 64, 128
+if "CHARS" not in globals():
+    CHARS = list("0123456789ABCDEFGHJKLMNPQRSTUVWXYZ") + ["_"]
+if "N_POS" not in globals() or "N_CHAR" not in globals():
+    N_POS, N_CHAR = 7, len(CHARS)
+if "eval_transform" not in globals():
+    eval_transform = transforms.ToTensor()
+
+if "make_reader_model" not in globals():
+    def make_reader_model():
+        def block(c_in, c_out):
+            return [nn.Conv2d(c_in, c_out, 3, padding=1), nn.BatchNorm2d(c_out), nn.ReLU(), nn.MaxPool2d(2)]
+        return nn.Sequential(
+            *block(3, 32), *block(32, 64), *block(64, 128), *block(128, 128),
+            nn.Flatten(), nn.Dropout(0.3),
+            nn.Linear(128 * 4 * 8, 256), nn.ReLU(),
+            nn.Linear(256, N_POS * N_CHAR),
+        )
+
+WEIGHTS_PATH = "reader_t3.pt"
+if "reader" in globals() and isinstance(reader, nn.Module):
+    ocr_model = reader.to(device).eval()
+    torch.save(ocr_model.state_dict(), WEIGHTS_PATH)
+    print(f"[OK] Connected to in-memory T3 reader model (device={device}, backed up to {WEIGHTS_PATH})")
+elif os.path.exists(WEIGHTS_PATH):
+    ocr_model = make_reader_model().to(device)
+    ocr_model.load_state_dict(torch.load(WEIGHTS_PATH, map_location=device))
+    ocr_model.eval()
+    print(f"[OK] Loaded T3 reader model from backup file {WEIGHTS_PATH} (device={device})")
+else:
+    raise RuntimeError("[ERROR] Trained reader model not found. Please run Cells 0-9 first before running this cell.")
+
+if "_pv_text_detector" not in globals() or _pv_text_detector is None:
+    print("[INFO] Loading license plate region detector (CRAFT)...")
+    _pv_text_detector = easyocr.Reader(["en"], gpu=(device == "cuda"), recognizer=False, verbose=False)
+
+_haar_path = os.path.join(cv2.data.haarcascades, "haarcascade_russian_plate_number.xml")
+_plate_cascade = cv2.CascadeClassifier(_haar_path) if os.path.exists(_haar_path) else None
+
+# 3. License plate localization + T3 `reader` CNN inference functions
+def predict_crop_with_reader(crop_rgb: np.ndarray):
+    pil_img = Image.fromarray(crop_rgb).convert("RGB").resize((IMG_W, IMG_H))
+    x = eval_transform(pil_img).unsqueeze(0).to(device)
+    with torch.no_grad():
+        probs = torch.softmax(ocr_model(x).view(N_POS, N_CHAR), dim=-1)
+        confs, idxs = probs.max(dim=-1)
+    pred_indices, pred_confs = idxs.cpu().tolist(), confs.cpu().tolist()
+    blank_idx = len(CHARS) - 1
+    text = "".join(CHARS[i] for i in pred_indices if i != blank_idx)
+    active_confs = [c for i, c in zip(pred_indices, pred_confs) if i != blank_idx]
+    avg_conf = float(np.mean(active_confs)) if active_confs else float(np.mean(pred_confs))
+    return text, avg_conf
+
+def _merge_adjacent_boxes(boxes):
+    if not boxes:
+        return []
+    merged = sorted([list(b) for b in boxes], key=lambda b: b[0])
+    changed = True
+    while changed:
+        changed = False
+        next_boxes, used = [], [False] * len(merged)
+        for i in range(len(merged)):
+            if used[i]:
+                continue
+            ax1, ay1, ax2, ay2 = merged[i]
+            for j in range(i + 1, len(merged)):
+                if used[j]:
+                    continue
+                bx1, by1, bx2, by2 = merged[j]
+                ah, bh = ay2 - ay1, by2 - by1
+                max_h = max(ah, bh, 1)
+                if min(ah, bh) / max_h &lt; 0.55:
+                    continue
+                if abs(((ay1 + ay2) * 0.5) - ((by1 + by2) * 0.5)) &gt; 0.5 * max_h:
+                    continue
+                if -0.35 * max_h &lt;= (bx1 - ax2) &lt;= 1.5 * max_h:
+                    nx1, ny1, nx2, ny2 = min(ax1, bx1), min(ay1, by1), max(ax2, bx2), max(ay2, by2)
+                    if (nx2 - nx1) / max(ny2 - ny1, 1) &lt;= 6.5:
+                        ax1, ay1, ax2, ay2 = nx1, ny1, nx2, ny2
+                        used[j], changed = True, True
+            used[i] = True
+            next_boxes.append([ax1, ay1, ax2, ay2])
+        merged = sorted(next_boxes, key=lambda b: b[0])
+    return merged
+
+def _iou(a, b):
+    ix1, iy1, ix2, iy2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    return inter / max((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter, 1) if inter else 0.0
+
+def recognize_plates_in_image(img_bgr: np.ndarray):
+    H, W = img_bgr.shape[:2]
+    img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    img_aspect = W / max(H, 1)
+
+    if W &lt;= 320 and H &lt;= 160 and 1.2 &lt;= img_aspect &lt;= 5.8:
+        text, conf = predict_crop_with_reader(img_rgb)
+        if text:
+            return [(0, 0, W, H, text, conf)]
+
+    raw_boxes = []
+    try:
+        horiz_list, free_list = _pv_text_detector.detect(img_rgb)
+        if horiz_list:
+            h_items = horiz_list[0] if (isinstance(horiz_list[0], list) and (not horiz_list[0] or isinstance(horiz_list[0][0], (list, tuple, np.ndarray)))) else horiz_list
+            for b in h_items:
+                if len(b) == 4 and int(b[1]) &gt; int(b[0]) and int(b[3]) &gt; int(b[2]):
+                    raw_boxes.append([int(b[0]), int(b[2]), int(b[1]), int(b[3])])
+        if free_list:
+            f_items = free_list[0] if (isinstance(free_list[0], list) and free_list[0] and isinstance(free_list[0][0], list) and len(free_list[0][0]) == 4 and isinstance(free_list[0][0][0], (list, tuple, np.ndarray))) else free_list
+            for poly in f_items:
+                if isinstance(poly, (list, tuple, np.ndarray)) and len(poly) == 4 and isinstance(poly[0], (list, tuple, np.ndarray)):
+                    xs, ys = [pt[0] for pt in poly], [pt[1] for pt in poly]
+                    if int(max(xs)) &gt; int(min(xs)) and int(max(ys)) &gt; int(min(ys)):
+                        raw_boxes.append([int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))])
+    except Exception as e:
+        print("CRAFT detect warning:", e)
+
+    candidate_boxes = []
+    for x1, y1, x2, y2 in _merge_adjacent_boxes(raw_boxes):
+        bw, bh = x2 - x1, y2 - y1
+        if bw &gt;= 0.52 * W and bh &gt;= 0.30 * H and 1.2 &lt;= img_aspect &lt;= 5.8:
+            candidate_boxes.append([0, 0, W, H])
+            continue
+        pad_x, pad_y = int(round(bw * 0.13)), int(round(bh * 0.36))
+        px1, py1, px2, py2 = max(0, x1 - pad_x), max(0, y1 - pad_y), min(W, x2 + pad_x), min(H, y2 + pad_y)
+        pw, ph = px2 - px1, py2 - py1
+        if ph &gt;= 14 and pw &gt;= 28 and 1.15 &lt;= (pw / max(ph, 1)) &lt;= 6.5:
+            candidate_boxes.append([px1, py1, px2, py2])
+
+    if not candidate_boxes and _plate_cascade is not None:
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        for (x, y, w, h) in _plate_cascade.detectMultiScale(gray, 1.1, 4, minSize=(40, 15)):
+            candidate_boxes.append([int(x), int(y), int(x + w), int(y + h)])
+
+    if not candidate_boxes and (1.2 &lt;= img_aspect &lt;= 5.8 or max(W, H) &lt;= 400):
+        candidate_boxes.append([0, 0, W, H])
+
+    scored = []
+    for x1, y1, x2, y2 in candidate_boxes:
+        crop = img_rgb[y1:y2, x1:x2]
+        if crop.size == 0:
+            continue
+        text, conf = predict_crop_with_reader(crop)
+        if len(text) &lt; 4 or conf &lt; 0.40:
+            continue
+        mix = 0.12 if (any(c.isdigit() for c in text) and any(c.isalpha() for c in text)) else 0.0
+        lbon = 0.08 if 5 &lt;= len(text) &lt;= 7 else 0.0
+        scored.append((conf + mix + lbon, [x1, y1, x2, y2], text, conf))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    kept = []
+    for _, box, text, conf in scored:
+        if not any(_iou(box, prev_box) &gt; 0.40 for prev_box, _, _ in kept):
+            kept.append((box, text, conf))
+            if len(kept) &gt;= 3:
+                break
+    return [(b[0], b[1], b[2], b[3], text, conf) for b, text, conf in kept]
+
+# 4. Create FastAPI server
+app = FastAPI(title="PlateVision AI Colab Backend (T3 Reader)")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "PlateVision AI v1.0"}
+    return {"status": "ok", "service": "PlateVision AI v1.0 (T3 Reader CNN)", "device": str(device)}
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
     t0 = time.time()
-    contents = await file.read()
-    image = Image.open(io.BytesIO(contents)).convert("RGB")
-
-    # ================================================================
-    # TODO: Plug in your trained YOLO + OCR license plate model here!
-    # Return pixel bounding boxes [x1, y1, x2, y2] matching `image`.
-    # Example:
-    #   results = yolo_model(image)
-    #   ... run OCR on each cropped plate ...
-    # ================================================================
+    img = cv2.imdecode(np.frombuffer(await file.read(), np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        raise HTTPException(status_code=400, detail="Failed to decode uploaded image file")
     detections = [
-        {
-            "plate": "ABC-1234",
-            "confidence": 0.98,
-            "bbox": [280, 272, 520, 348]
-        }
+        {"plate": str(t), "text": str(t), "confidence": round(float(c), 4), "bbox": [int(x1), int(y1), int(x2), int(y2)]}
+        for x1, y1, x2, y2, t, c in recognize_plates_in_image(img)
     ]
+    return {"detections": detections, "plates": detections, "inference_time_ms": round((time.time() - t0) * 1000)}
 
-    return {
-        "detections": detections,
-        "inference_time_ms": round((time.time() - t0) * 1000)
-    }
+# 5. Automatically find a free port starting from 8000 and launch Cloudflare Tunnel
+if "_pv_uvicorn_server" in globals() and _pv_uvicorn_server is not None:
+    _pv_uvicorn_server.should_exit = True
+    time.sleep(0.8)
 
-# 3. Launch Uvicorn &amp; open a public Cloudflare Tunnel URL
-threading.Thread(target=lambda: uvicorn.run(app, host="0.0.0.0", port=8000), daemon=True).start()
-proc = subprocess.Popen(
-    ["./cloudflared", "tunnel", "--url", "http://localhost:8000"],
-    stderr=subprocess.PIPE, text=True
-)
-for line in proc.stderr:
+def _find_free_port(start_port=8000):
+    for p in range(start_port, start_port + 50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:
+                return p
+    raise RuntimeError("No available local port found")
+
+PORT = _find_free_port(8000)
+_pv_uvicorn_server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning"))
+threading.Thread(target=_pv_uvicorn_server.run, daemon=True).start()
+
+for _ in range(25):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=1) as resp:
+            if resp.status == 200:
+                break
+    except Exception:
+        time.sleep(0.2)
+
+print(f"[OK] FastAPI started successfully on local port {PORT}")
+
+if "_pv_tunnel_proc" in globals() and _pv_tunnel_proc is not None:
+    try:
+        _pv_tunnel_proc.terminate()
+    except Exception:
+        pass
+
+if not (os.path.exists("cloudflared") and os.path.getsize("cloudflared") &gt; 1_000_000):
+    urllib.request.urlretrieve("https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64", "cloudflared")
+    os.chmod("cloudflared", 0o755)
+
+_pv_tunnel_proc = subprocess.Popen(["./cloudflared", "tunnel", "--url", f"http://127.0.0.1:{PORT}"], stderr=subprocess.PIPE, text=True)
+for line in _pv_tunnel_proc.stderr:
     match = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
     if match:
-        print("==&gt; Paste this URL into PlateVision AI Backend Config:", match.group(0))
-        break</pre>
+        url = match.group(0)
+        print("\nColab Tunnel URL:", url)
+        print(f"One-click auto-connect: https://k0917933177-byte.github.io/platevision-ai/?colab={url}")
+        break</code></pre>
       </div>
       <div class="px-5 py-3.5 border-t border-hairline flex items-center justify-end bg-obsidian">
         <button id="copyColabBtn" type="button" class="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs transition-colors">
@@ -1709,8 +1882,39 @@ for line in proc.stderr:
         copyToClipboard(el.colabCodeBlock.textContent, 'Colab API script copied!');
       });
 
+      // One-click ?colab=<url> auto-connect on page load
+      async function handleColabQueryParam() {
+        const rawParam = new URLSearchParams(window.location.search).get('colab');
+        if (!rawParam) return;
+        const cleanUrl = rawParam.trim().replace(/\/+$/, '');
+        if (!/^https?:\/\//i.test(cleanUrl)) return;
+
+        state.config.engine = 'colab';
+        state.config.colabUrl = cleanUrl;
+        state.draftEngine = 'colab';
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.config));
+        updateEngineStatusUI();
+
+        const healthUrl = getColabHealthUrl(cleanUrl);
+        try {
+          const headers = { 'ngrok-skip-browser-warning': 'true' };
+          if (state.config.colabKey.trim()) {
+            headers['Authorization'] = `Bearer ${state.config.colabKey.trim()}`;
+          }
+          const res = await fetch(healthUrl, { headers });
+          if (res.ok) {
+            showToast('Auto-connected to Colab backend', 'success');
+          } else {
+            showToast(`Colab URL saved, but /health returned HTTP ${res.status}`, 'error');
+          }
+        } catch {
+          showToast('Colab URL saved, but /health check failed. Verify tunnel is running.', 'error');
+        }
+      }
+
       // Init
       updateEngineStatusUI();
+      handleColabQueryParam();
     })();
   </script>
 </body>
